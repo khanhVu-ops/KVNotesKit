@@ -3,7 +3,7 @@
 Reusable private-notes text and UI components for iOS 18 and later.
 
 The package deliberately owns Markdown behavior and screens, but never vault persistence,
-encryption keys, trash policy, favourites, or decoy scopes. Hosts provide those capabilities
+encryption keys, trash policy, or favourites. Hosts provide those capabilities
 through the ports in `KVNotesCore`.
 
 ## Targets
