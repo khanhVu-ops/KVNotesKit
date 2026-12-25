@@ -101,27 +101,48 @@ public enum MarkdownInsertion {
         return Result(text: result, caretOffset: caret)
     }
 
+    /// Takes the marker off every selected line, which is what turns a heading or a list back into
+    /// plain text.
+    public static func clearLineStyle(in text: String, selection range: Range<Int>) -> Result {
+        prefixLines(of: text, range: clamp(range, in: text), with: "")
+    }
+
+    /// Gives every selected line the same marker, or takes it off when they all have it already.
+    ///
+    /// Blank lines between others are left alone: a box in front of nothing is not a step.
     private static func prefixLines(
         of text: String,
         range: Range<Int>,
         with prefix: String
     ) -> Result {
-        let lineStart = startOfLine(in: text, at: range.lowerBound)
-        let existing = existingPrefixLength(in: text, atLineStart: lineStart)
-        var result = text
-        let insertAt = index(text, lineStart)
-        if existing > 0 {
-            let existingEnd = index(text, lineStart + existing)
-            let current = String(text[insertAt..<existingEnd])
-            if current == prefix {
-                result.replaceSubrange(insertAt..<existingEnd, with: "")
-                return Result(text: result, caretOffset: max(lineStart, range.upperBound - existing))
-            }
-            result.replaceSubrange(insertAt..<existingEnd, with: prefix)
-            return Result(text: result, caretOffset: range.upperBound - existing + prefix.count)
+        var starts = [startOfLine(in: text, at: range.lowerBound)]
+        var cursor = starts[0]
+        for character in text[index(text, cursor)..<index(text, range.upperBound)] {
+            cursor += 1
+            // A selection that ends right after a line break does not reach into the next line.
+            if character.isNewline, cursor < range.upperBound { starts.append(cursor) }
         }
-        result.insert(contentsOf: prefix, at: insertAt)
-        return Result(text: result, caretOffset: range.upperBound + prefix.count)
+        if starts.count > 1 {
+            starts.removeAll { start in text[index(text, start)...].prefix { !$0.isNewline }.allSatisfy(\.isWhitespace) }
+        }
+
+        let markers = starts.map { existingMarker(in: text, atLineStart: $0) }
+        let isRemoving = !markers.isEmpty && markers.allSatisfy { $0.text == prefix }
+        let replacement = isRemoving ? "" : prefix
+
+        var result = text
+        var caret = range.upperBound
+        for (start, marker) in zip(starts, markers).reversed() {
+            let markerStart = start + marker.indentation
+            let markerEnd = markerStart + marker.text.count
+            result.replaceSubrange(
+                index(result, markerStart)..<index(result, markerEnd),
+                with: replacement
+            )
+            // A caret inside the marker lands right after the new one.
+            caret = max(caret, markerEnd) + replacement.count - marker.text.count
+        }
+        return Result(text: result, caretOffset: caret)
     }
 
     /// Wraps the selection in a ```` ```secret ```` fence, keeping the selected text as the
@@ -167,11 +188,13 @@ public enum MarkdownInsertion {
         return cursor
     }
 
-    private static func existingPrefixLength(in text: String, atLineStart offset: Int) -> Int {
-        // Longest first: on `- [ ] milk` the bullet marker also matches, and stripping only the
-        // `- ` would leave the box behind as `[ ] milk`.
-        let markers = ["- [ ] ", "- [x] ", "- [X] ", "### ", "## ", "# ", "> ", "- ", "* ", "+ "]
-        let line = text[index(text, offset)...].prefix { !$0.isNewline }
-        return markers.first(where: line.hasPrefix)?.count ?? 0
+    private static func existingMarker(
+        in text: String,
+        atLineStart offset: Int
+    ) -> (indentation: Int, text: String) {
+        let line = String(text[index(text, offset)...].prefix { !$0.isNewline }) as NSString
+        let whole = NSRange(location: 0, length: line.length)
+        guard let marker = NoteLineMarker.find(in: line, line: whole) else { return (0, "") }
+        return (marker.indentation, line.substring(with: marker.range))
     }
 }

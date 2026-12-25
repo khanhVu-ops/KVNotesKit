@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Add `NoteCanvas`: one page with the title, a caption and the Markdown body in a single scroll. Marks
+  other than the ones on the line being edited are tucked away, check boxes and bullets are drawn,
+  matches are highlighted, and the caret is kept between the host's own bars. It takes state and
+  `send` as closures, so a host builds its own bars around it. `NoteEditorScreen` is unchanged.
+- `NoteEditorViewModel` answers how a visit ended (`Outcome`), opens without an unlock authority, pins
+  from inside a note, reports the style of the current line (`lineStyle`) and can clear it.
+- `NoteLineMarker` and `NotePlainText` give hosts the reading of a line and a note without its marks.
+
 - Letter-spacing drops to zero for Arabic and Hindi (`scriptTracking`): tracking pries joined scripts apart, and every caps label in Notes was drawn that way in Arabic.
 - `NotesListScreen` takes `isCreateLocked` and `authorizeCreate`: the host is asked before the
   template sheet opens, and both create controls show a small lock while it will ask first. The

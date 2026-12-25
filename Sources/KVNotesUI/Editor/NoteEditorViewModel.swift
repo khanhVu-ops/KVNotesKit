@@ -6,6 +6,8 @@ public struct NoteEditorState: Equatable, Sendable {
     public enum Mode: Equatable, Sendable { case edit, read }
     public enum SaveStatus: Equatable, Sendable { case idle, unsaved, saving, saved(Date), failed }
     public enum UnlockPhase: Equatable, Sendable { case waiting, authenticating, denied, granted }
+    /// Something the person has to know about before they go on.
+    public enum Failure: Equatable, Sendable { case save, discard }
 
     public var note: NoteDigest?
     public var title = ""
@@ -18,6 +20,11 @@ public struct NoteEditorState: Equatable, Sendable {
     public var saveStatus: SaveStatus = .idle
     public var folders: [String] = []
     public var isLoading = false
+    /// The note exists and could not be read. Nothing may be typed over it.
+    public var loadFailed = false
+    public var failure: Failure?
+    /// The visit is over and the screen may go.
+    public var isClosed = false
     public var isLocked = false
     public var unlockPhase: UnlockPhase = .waiting
     public var showOptions = false
@@ -53,6 +60,8 @@ public struct NoteEditorState: Equatable, Sendable {
         public var currentNumber: Int { matches.isEmpty ? 0 : currentIndex + 1 }
     }
 
+    public init() {}
+
     public var isAuthenticating: Bool { unlockPhase == .authenticating }
     public var authenticationDenied: Bool { unlockPhase == .denied }
 
@@ -66,6 +75,14 @@ public struct NoteEditorState: Equatable, Sendable {
             createdAt: note?.createdAt ?? Date(),
             lastEditedAt: note?.lastEditedAt ?? Date()
         )
+    }
+    public var isPinned: Bool { note?.isPinned ?? false }
+    /// What kind of line the caret is on, for the keys that change it. `nil` is plain text.
+    public var lineStyle: NoteLineMarker.Kind? {
+        let offset = min(max(selection.lowerBound, 0), body.count)
+        let caret = NSRange(body.startIndex..<body.index(body.startIndex, offsetBy: offset), in: body).length
+        let text = body as NSString
+        return NoteLineMarker.find(in: text, line: text.lineRange(for: NSRange(location: caret, length: 0)))?.kind
     }
     public var titlePlaceholder: String { NoteTextDerivation.derivedTitle(from: body) }
     public var hasContent: Bool {
@@ -85,6 +102,15 @@ public struct NoteEditorState: Equatable, Sendable {
 @MainActor
 @Observable
 public final class NoteEditorViewModel {
+    /// How the visit to a note ended, told once.
+    public enum Outcome: Equatable, Sendable {
+        case unchanged
+        case saved(isNew: Bool)
+        case discarded(NoteID)
+        /// The screen was left before the last words could be written.
+        case failed
+    }
+
     public static let autosaveDelay: Duration = .milliseconds(1_200)
     /// Typing inside this window folds into the previous undo entry, so one undo removes a word
     /// rather than a keystroke. Anything else — a toolbar key, a ticked checkbox, a pause — opens
@@ -105,6 +131,7 @@ public final class NoteEditorViewModel {
         case setBody(String)
         case setMode(NoteEditorState.Mode)
         case insert(MarkdownToken, Range<Int>)
+        case clearLineStyle(Range<Int>)
         case insertText(String, Range<Int>)
         case applyContinuation(text: String, caretOffset: Int)
         case indent
@@ -123,18 +150,36 @@ public final class NoteEditorViewModel {
         case setIcon(String?)
         case toggleBiometricLock
         case toggleHiddenPreview
+        case togglePin
         case openOptions
         case dismissOptions
         case dismissToast
         case authenticate
         case pinAuthenticated
         case sessionLocked
+        case sessionUnlocked
+        case retryLoad
+        /// Asks to leave: what is unsaved is written first, and a write that fails keeps the
+        /// screen where it is.
+        case close
+        /// The screen is already gone, by a swipe for one.
+        case leave
+        case discard
+        case dismissFailure
     }
 
     public private(set) var state: NoteEditorState
     @ObservationIgnored private let store: any NoteStore
-    @ObservationIgnored private let unlockAuthority: any NoteUnlockAuthority
+    @ObservationIgnored private let unlockAuthority: (any NoteUnlockAuthority)?
     @ObservationIgnored private let onChange: @MainActor @Sendable () -> Void
+    @ObservationIgnored private let onFinish: @MainActor @Sendable (Outcome) -> Void
+    @ObservationIgnored private var finishTask: Task<Void, Never>?
+    @ObservationIgnored private var pinTask: Task<Void, Never>?
+    @ObservationIgnored private var hasFinished = false
+    @ObservationIgnored private var isNew: Bool
+    @ObservationIgnored private var hasSaved = false
+    /// Whether anything was typed or removed since the text was read.
+    @ObservationIgnored private var hasEdited = false
     @ObservationIgnored private var autosaveTask: Task<Void, Never>?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var authenticationTask: Task<Void, Never>?
@@ -150,12 +195,15 @@ public final class NoteEditorViewModel {
         note: NoteDigest? = nil,
         template: NoteTemplate? = nil,
         store: any NoteStore,
-        unlockAuthority: any NoteUnlockAuthority,
-        onChange: @escaping @MainActor @Sendable () -> Void = {}
+        unlockAuthority: (any NoteUnlockAuthority)? = nil,
+        onChange: @escaping @MainActor @Sendable () -> Void = {},
+        onFinish: @escaping @MainActor @Sendable (Outcome) -> Void = { _ in }
     ) {
         self.store = store
         self.unlockAuthority = unlockAuthority
         self.onChange = onChange
+        self.onFinish = onFinish
+        self.isNew = note == nil
         var state = NoteEditorState()
         state.note = note
         state.title = note?.isTitleUserProvided == true ? note?.title ?? "" : ""
@@ -187,6 +235,8 @@ public final class NoteEditorViewModel {
     public func send(_ action: Action) {
         switch action {
         case .onAppear:
+            hasFinished = false
+            state.isClosed = false
             loadIndex()
             if !state.isLocked { loadBody() }
         case .setTitle(let title):
@@ -208,6 +258,14 @@ public final class NoteEditorViewModel {
             state.pendingCaretOffset = result.caretOffset
             state.selection = result.caretOffset..<result.caretOffset
             dirty()
+        case .clearLineStyle(let selection):
+            let result = MarkdownInsertion.clearLineStyle(in: state.body, selection: selection)
+            guard result.text != state.body else { return }
+            recordUndoSnapshot(coalescingTyping: false)
+            state.body = result.text
+            state.pendingCaretOffset = result.caretOffset
+            state.selection = result.caretOffset..<result.caretOffset
+            dirty()
         case .toggleTask(let line):
             // Read mode becomes a write path here, and it takes the same one every other change
             // takes: mutate the body, then `save()`, which serialises behind an in-flight save
@@ -219,6 +277,7 @@ public final class NoteEditorViewModel {
             recordUndoSnapshot(coalescingTyping: false)
             state.body = toggled
             state.saveStatus = .unsaved
+            hasEdited = true
             save()
         case .insertText(let value, let selection):
             guard !value.isEmpty else { return }
@@ -307,6 +366,8 @@ public final class NoteEditorViewModel {
             } else {
                 apply(NoteAttributePatch(hidesPreview: state.hidesPreview))
             }
+        case .togglePin:
+            togglePin()
         case .openOptions:
             if state.note == nil, state.hasContent { save() }
             state.showOptions = true
@@ -323,9 +384,16 @@ public final class NoteEditorViewModel {
             loadTask?.cancel()
             authenticationTask?.cancel()
             gateTask?.cancel()
-            saveTask?.cancel()
+            // A write already on its way holds its own copy of the text and is left to finish:
+            // stopping it here would drop the last words typed before the phone locked.
             attributeTask?.cancel()
             queuedSave = false
+            hasEdited = false
+            state.isLoading = state.note != nil
+            state.failure = nil
+            state.find = NoteEditorState.Find()
+            state.selection = 0..<0
+            state.pendingCaretOffset = nil
             state.body = ""
             state.title = ""
             state.isLocked = state.note?.requiresBiometricUnlock ?? false
@@ -339,6 +407,90 @@ public final class NoteEditorViewModel {
             lastTypingSnapshotAt = nil
             state.canUndo = false
             state.canRedo = false
+        case .sessionUnlocked, .retryLoad:
+            guard state.note != nil, !state.isLocked else { return }
+            state.isLoading = true
+            loadBody()
+        case .close:
+            finish(isLeaving: false)
+        case .leave:
+            finish(isLeaving: true)
+        case .discard:
+            discard()
+        case .dismissFailure:
+            state.failure = nil
+        }
+    }
+
+    /// Ends the visit once everything typed is on disk.
+    ///
+    /// Strong captures on purpose, unlike the tasks above: a swipe lets go of the screen and of
+    /// this object with it, and the last words still have to be written.
+    private func finish(isLeaving: Bool) {
+        guard !hasFinished, finishTask == nil else { return }
+        if state.note != nil, hasEdited, !state.isLoading, !state.hasContent {
+            // Emptied by hand. Keeping the old text would bring back what was just erased, so the
+            // note goes to the trash, where the text it had can still be found.
+            discard()
+            return
+        }
+        save()
+        finishTask = Task {
+            while let saveTask { await saveTask.value }
+            finishTask = nil
+            if state.isDirty {
+                if isLeaving { end(.failed) } else { state.failure = .save }
+            } else {
+                end(hasSaved ? .saved(isNew: isNew) : .unchanged)
+            }
+        }
+    }
+
+    private func discard() {
+        guard !hasFinished, finishTask == nil else { return }
+        autosaveTask?.cancel()
+        queuedSave = false
+        finishTask = Task {
+            while let saveTask { await saveTask.value }
+            autosaveTask?.cancel()
+            finishTask = nil
+            guard let id = state.note?.id else {
+                state.saveStatus = .idle
+                end(.unchanged)
+                return
+            }
+            do {
+                try await store.discard(id)
+                state.saveStatus = .idle
+                onChange()
+                end(.discarded(id))
+            } catch {
+                state.failure = .discard
+            }
+        }
+    }
+
+    private func end(_ outcome: Outcome) {
+        hasFinished = true
+        state.isClosed = true
+        onFinish(outcome)
+    }
+
+    private func togglePin() {
+        guard let id = state.note?.id else { return }
+        let isPinned = !state.isPinned
+        state.note?.isPinned = isPinned
+        // Taken now rather than read inside: each write waits for the ones asked for before it, so
+        // no two of them can end up waiting for each other.
+        let earlier = [pinTask, saveTask]
+        pinTask = Task {
+            for task in earlier { await task?.value }
+            do {
+                _ = try await store.apply(NoteAttributePatch(isPinned: isPinned), to: id)
+                onChange()
+            } catch {
+                state.note?.isPinned = !isPinned
+            }
         }
     }
 
@@ -401,6 +553,7 @@ public final class NoteEditorViewModel {
 
     private func dirty() {
         state.saveStatus = .unsaved
+        hasEdited = true
         // The body just changed under the matches.
         if state.find.isOpen { refreshFindMatches(startingAt: state.find.currentMatch?.location ?? 0) }
         autosaveTask?.cancel()
@@ -421,21 +574,27 @@ public final class NoteEditorViewModel {
     private func loadBody() {
         guard let id = state.note?.id, state.isLoading else { return }
         loadTask?.cancel()
+        state.loadFailed = false
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
-                state.body = try await store.body(id)
+                let body = try await store.body(id)
+                guard !Task.isCancelled else { return }
+                state.body = body
+                // Locking cleared the title along with the text.
+                if state.title.isEmpty, let note = state.note, note.isTitleUserProvided { state.title = note.title }
                 state.isLoading = false
             } catch {
+                guard !Task.isCancelled else { return }
                 state.isLoading = false
-                state.saveStatus = .failed
+                state.loadFailed = true
             }
         }
     }
 
     private func authenticate() {
         guard state.isLocked, authenticationTask == nil else { return }
-        guard unlockAuthority.offer.biometric != nil else { return }
+        guard let unlockAuthority, unlockAuthority.offer.biometric != nil else { return }
         state.unlockPhase = .authenticating
         authenticationTask = Task { [weak self] in
             guard let self else { return }
@@ -488,8 +647,11 @@ public final class NoteEditorViewModel {
             requiresBiometricUnlock: state.requiresBiometricUnlock,
             hidesPreview: state.hidesPreview
         )
+        // A pin on its way rewrites the same record.
+        let pin = pinTask
         saveTask = Task { [weak self] in
             guard let self else { return }
+            await pin?.value
             do {
                 let saved = if let existing {
                     try await store.update(existing.id, body: body, title: title)
@@ -500,7 +662,11 @@ public final class NoteEditorViewModel {
                 let desiredIcon = state.icon
                 let desiredLock = state.requiresBiometricUnlock
                 let desiredHiding = state.hidesPreview
+                // A pin asked for since is still on its way to the record this came from.
+                let isPinned = existing == nil ? saved.isPinned : state.isPinned
                 state.note = saved
+                state.note?.isPinned = isPinned
+                hasSaved = true
                 state.initialTemplateMarkdown = nil
                 state.folder = desiredFolder
                 state.icon = desiredIcon

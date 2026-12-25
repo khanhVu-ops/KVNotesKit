@@ -87,29 +87,21 @@ public enum NoteSyntaxHighlighting {
             return
         }
 
-        if let level = headingLevel(of: line, from: contentStart) {
-            let markerLength = level + 1
-            spans.append(NoteStyleSpan(kind: .syntax, range: NSRange(location: start, length: markerLength)))
-            let bodyStart = start + markerLength
-            let bodyLength = max(0, lineRange.location + lineRange.length - bodyStart)
-            spans.append(NoteStyleSpan(
-                kind: .heading(level: level),
-                range: NSRange(location: bodyStart, length: bodyLength)
-            ))
-        } else if isQuote(line, from: contentStart) {
-            spans.append(NoteStyleSpan(kind: .syntax, range: NSRange(location: start, length: 2)))
-            let bodyStart = start + 2
-            spans.append(NoteStyleSpan(
-                kind: .quote,
-                range: NSRange(location: bodyStart, length: max(0, lineRange.location + lineRange.length - bodyStart))
-            ))
-        } else if let task = taskMarker(in: line, from: contentStart) {
-            spans.append(NoteStyleSpan(
-                kind: .taskMarker(isDone: task.isDone),
-                range: NSRange(location: start, length: task.length)
-            ))
-        } else if isBullet(line, from: contentStart) {
-            spans.append(NoteStyleSpan(kind: .syntax, range: NSRange(location: start, length: 2)))
+        if let marker = NoteLineMarker.find(in: text, line: lineRange) {
+            let bodyStart = NSMaxRange(marker.range)
+            let body = NSRange(location: bodyStart, length: max(0, NSMaxRange(lineRange) - bodyStart))
+            switch marker.kind {
+            case .heading(let level):
+                spans.append(NoteStyleSpan(kind: .syntax, range: marker.range))
+                spans.append(NoteStyleSpan(kind: .heading(level: level), range: body))
+            case .quote:
+                spans.append(NoteStyleSpan(kind: .syntax, range: marker.range))
+                spans.append(NoteStyleSpan(kind: .quote, range: body))
+            case .task(let isDone):
+                spans.append(NoteStyleSpan(kind: .taskMarker(isDone: isDone), range: marker.range))
+            case .bullet:
+                spans.append(NoteStyleSpan(kind: .syntax, range: marker.range))
+            }
         }
 
         appendInlineSpans(of: line, lineOrigin: lineRange.location, into: &spans)
@@ -176,42 +168,6 @@ public enum NoteSyntaxHighlighting {
             return false
         }
         return true
-    }
-
-    private static func headingLevel(of line: NSString, from start: Int) -> Int? {
-        var hashes = 0
-        var index = start
-        while index < line.length, line.character(at: index) == 0x23 { // #
-            hashes += 1
-            index += 1
-        }
-        guard (1...3).contains(hashes), index < line.length, isSpace(line.character(at: index)) else {
-            return nil
-        }
-        return hashes
-    }
-
-    private static func isQuote(_ line: NSString, from start: Int) -> Bool {
-        start + 1 < line.length && line.character(at: start) == 0x3E && isSpace(line.character(at: start + 1))
-    }
-
-    private static func isBullet(_ line: NSString, from start: Int) -> Bool {
-        guard start + 1 < line.length else { return false }
-        let marker = line.character(at: start)
-        return (marker == 0x2D || marker == 0x2A || marker == 0x2B) && isSpace(line.character(at: start + 1))
-    }
-
-    private static func taskMarker(in line: NSString, from start: Int) -> (isDone: Bool, length: Int)? {
-        guard isBullet(line, from: start), start + 5 < line.length else { return nil }
-        var index = start + 1
-        while index < line.length, isSpace(line.character(at: index)) { index += 1 }
-        guard index + 3 < line.length, line.character(at: index) == 0x5B else { return nil } // [
-        let box = line.character(at: index + 1)
-        guard box == 0x20 || box == 0x78 || box == 0x58 else { return nil } // space, x, X
-        guard line.character(at: index + 2) == 0x5D, isSpace(line.character(at: index + 3)) else {
-            return nil
-        }
-        return (box != 0x20, index + 4 - start)
     }
 
     private static func isSpace(_ character: unichar) -> Bool {
