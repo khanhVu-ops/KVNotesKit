@@ -32,9 +32,9 @@ final class NoteMark: NSObject {
 @MainActor
 final class NoteCanvasStyling {
     /// Room a box takes in front of its words, and a bullet or a quote bar in front of theirs.
-    static let boxSlot: CGFloat = 34
-    static let bulletSlot: CGFloat = 20
-    static let quoteSlot: CGFloat = 16
+    nonisolated static let boxSlot: CGFloat = 34
+    nonisolated static let bulletSlot: CGFloat = 20
+    nonisolated static let quoteSlot: CGFloat = 16
 
     let bodyFont: UIFont
     private let headingFonts: [UIFont]
@@ -111,12 +111,27 @@ final class NoteCanvasStyling {
         let marker = NoteLineMarker.find(in: text, line: line)
         let attributes = marker.map(lineAttributes) ?? base
         storage.setAttributes(attributes, range: line)
-        if let marker { styleMarker(marker, in: storage, text: text) }
+        if let marker {
+            styleMarker(marker, in: storage, text: text)
+            alignToWords(line, after: marker, in: storage, text: text)
+        }
 
         let markerEnd = marker.map { NSMaxRange($0.range) } ?? line.location
         for span in NoteSyntaxHighlighting.spans(in: text, range: line) where span.range.location >= markerEnd {
             styleInline(span, in: storage, isActive: isActive, font: attributes[.font] as? UIFont ?? bodyFont)
         }
+    }
+
+    /// The words decide which side a line starts on. Left to itself, the `x` of a ticked box is a
+    /// Latin letter, and would turn a line of Arabic around.
+    private func alignToWords(_ line: NSRange, after marker: NoteLineMarker, in storage: NSTextStorage, text: NSString) {
+        let start = NSMaxRange(marker.range)
+        guard text.substring(with: NSRange(location: start, length: NSMaxRange(line) - start)).isRightToLeftText,
+              let style = storage.attribute(.paragraphStyle, at: line.location, effectiveRange: nil) as? NSParagraphStyle,
+              let mirrored = style.mutableCopy() as? NSMutableParagraphStyle
+        else { return }
+        mirrored.baseWritingDirection = .rightToLeft
+        storage.addAttribute(.paragraphStyle, value: mirrored, range: line)
     }
 
     private func lineAttributes(for marker: NoteLineMarker) -> [NSAttributedString.Key: Any] {

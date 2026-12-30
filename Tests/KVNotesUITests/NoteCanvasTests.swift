@@ -73,6 +73,30 @@ final class NoteCanvasTests: XCTestCase {
         XCTAssertEqual(open, done, accuracy: 0.5)
     }
 
+    /// Arabic starts at the right margin: the box against it, the words one slot in, ticked or not.
+    func testRightToLeftBoxesSitAtTheRightMargin() throws {
+        let body = "- [ ] استعارة الكاميرا\n- [x] استلام الخاتم\n- الموعد"
+        let view = canvas(body)
+        let layout = try XCTUnwrap(view.bodyView.layoutManager as? NoteCanvasLayoutManager)
+        let width = view.bodyView.textContainer.size.width
+        layout.ensureLayout(for: view.bodyView.textContainer)
+        var firstLetters: [CGFloat] = []
+        var start = 0
+        for line in body.components(separatedBy: "\n") {
+            let range = NSRange(location: start, length: (line as NSString).length)
+            let marker = try XCTUnwrap(NoteLineMarker.find(in: body as NSString, line: range))
+            let box = try XCTUnwrap(layout.markRect(forCharacterRange: marker.range))
+            XCTAssertEqual(box.maxX, width, accuracy: 0.5, line)
+            // Every line opens with the same letter, so its left edge can be compared.
+            firstLetters.append(layout.location(forGlyphAt: layout.glyphIndexForCharacter(at: NSMaxRange(marker.range))).x)
+            start = NSMaxRange(range) + 1
+        }
+        XCTAssertEqual(firstLetters[0], firstLetters[1], accuracy: 0.5)
+        XCTAssertLessThan(firstLetters[0], width - NoteCanvasStyling.boxSlot)
+        XCTAssertGreaterThan(firstLetters[0], width - NoteCanvasStyling.boxSlot - 12)
+        XCTAssertEqual(firstLetters[2] - firstLetters[0], NoteCanvasStyling.boxSlot - NoteCanvasStyling.bulletSlot, accuracy: 0.5)
+    }
+
     func testTickingChangesOneLetterAndKeepsThePlace() {
         let long = (0..<200).map { "- [ ] Item \($0)" }.joined(separator: "\n")
         let view = canvas(long)

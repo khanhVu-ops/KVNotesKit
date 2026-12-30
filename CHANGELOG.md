@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix check boxes and bullets in Arabic and Hebrew notes: a ticked line no longer turns left-to-right
+  because of its `x`, and an open box no longer hangs over the right margin.
 - Add `NoteCanvas`: one page with the title, a caption and the Markdown body in a single scroll. Marks
   other than the ones on the line being edited are tucked away, check boxes and bullets are drawn,
   matches are highlighted, and the caret is kept between the host's own bars. It takes state and
